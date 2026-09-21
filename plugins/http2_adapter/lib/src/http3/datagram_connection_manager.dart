@@ -1,6 +1,8 @@
 part of '../http3_adapter.dart';
 
 const int _h3NoError = 0x0100;
+const int _h3FrameError = 0x0106;
+const int _h3ExcessiveLoad = 0x0107;
 
 class Http3ConnectionTerminatedException implements Exception {
   const Http3ConnectionTerminatedException(this.termination);
@@ -31,6 +33,7 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
     this.http3FailureCooldown = const Duration(minutes: 5),
     this.http3ConnectTimeout = const Duration(seconds: 15),
     this.useNativeUdp = false,
+    this.datagramSocketFactory,
   })  : _idleTimeout = idleTimeout,
         _ownsTcpConnectionManager = tcpConnectionManager == null,
         _tcpConnectionManager = tcpConnectionManager ??
@@ -50,6 +53,7 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
   final Duration http3FailureCooldown;
   final Duration http3ConnectTimeout;
   final bool useNativeUdp;
+  final Http3DatagramSocketFactory? datagramSocketFactory;
   final int _idleTimeout;
 
   final _connections = <String, _DatagramHttp3ConnectionState>{};
@@ -58,6 +62,8 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
   final _failedHttp3Origins = <String, _FailedHttp3AlternativeService>{};
   final _newTokens = <String, _DatagramHttp3CachedToken>{};
   final _resumptionStates = <String, _DatagramHttp3CachedResumptionState>{};
+  static const int _maximumResumptionCacheBytes = 512 * 1024;
+  int _resumptionCacheBytes = 0;
 
   bool _closed = false;
   bool _forceClosed = false;
@@ -82,10 +88,31 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
 
     final origin = _originKey(options.uri);
     var state = _connections[origin];
+
+    // A Dart timer can be suspended while the application is in the
+    // background.  Do this check synchronously so a delayed timer cannot
+    // make a dead QUIC connection look reusable after resume.
+    if (state != null &&
+        state.isIdleExpired(
+          DateTime.now().millisecondsSinceEpoch,
+          _idleTimeout,
+        )) {
+      if (identical(_connections[origin], state)) {
+        _connections.remove(origin);
+      }
+      unawaited(state.dispose());
+      state = null;
+    }
+
     if (state == null ||
         !state.connection.isOpen ||
         !state.connection.canAcceptRequests) {
-      state?.dispose();
+      if (state != null) {
+        if (identical(_connections[origin], state)) {
+          _connections.remove(origin);
+        }
+        unawaited(state.dispose());
+      }
       final existingConnect = _connectFutures[origin];
       final initFuture = existingConnect ??
           (_connectFutures[origin] = _connect(options, alternative));
@@ -119,7 +146,7 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
         : null;
     final allowEarlyData = _isReplaySafeHttpMethod(options.method);
     final cachedResumption =
-        allowEarlyData ? _resumptionStates.remove(origin) : null;
+        allowEarlyData ? _removeResumptionState(origin) : null;
     final resumptionState = cachedResumption != null &&
             cachedResumption.host == alternative.host &&
             cachedResumption.port == alternative.port
@@ -133,12 +160,11 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
         : http3ConnectTimeout;
     late final RawDatagramSecureSocket socket;
     try {
-      socket = await RawDatagramSecureSocket.connect(
-        alternative.host,
-        alternative.port,
+      final socketOptions = Http3DatagramSocketOptions(
+        host: alternative.host,
+        port: alternative.port,
         context: clientConfig.context,
         onBadCertificate: clientConfig.onBadCertificate,
-        supportedProtocols: const <String>['h3'],
         protocolSettings: (clientConfig.useAlps ?? Platform.isAndroid)
             ? {'h3': Uint8List(0)}
             : {},
@@ -149,6 +175,8 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
         useNativeUdp: useNativeUdp,
         timeout: timeout,
       );
+      socket = await (datagramSocketFactory?.call(socketOptions) ??
+          socketOptions.connect());
     } on Object catch (error, stackTrace) {
       if (_isHttp3Unavailable(error)) {
         _markHttp3AlternativeUnavailable(origin, alternative);
@@ -170,15 +198,12 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
         }
       },
       onResumptionState: (resumptionState) {
-        _resumptionStates.remove(origin);
-        _resumptionStates[origin] = _DatagramHttp3CachedResumptionState(
+        _cacheResumptionState(
+          origin,
           host: alternative.host,
           port: alternative.port,
-          state: Uint8List.fromList(resumptionState),
+          state: resumptionState,
         );
-        if (_resumptionStates.length > 64) {
-          _resumptionStates.remove(_resumptionStates.keys.first);
-        }
       },
     );
     if (socket.isHandshakeComplete) {
@@ -211,8 +236,11 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
       }
     };
     state.delayClose(_closed ? 50 : _idleTimeout, () {
-      _connections.remove(_originKey(uri));
-      state.connection.finish();
+      final stateOrigin = _originKey(uri);
+      if (identical(_connections[stateOrigin], state)) {
+        _connections.remove(stateOrigin);
+      }
+      unawaited(state.dispose());
     });
     return state;
   }
@@ -271,7 +299,7 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
           _advertisedHttp3Origins.remove(origin);
           _failedHttp3Origins.remove(origin);
           _newTokens.remove(origin);
-          _resumptionStates.remove(origin);
+          _removeResumptionState(origin);
           continue;
         }
         if (alternative != null) {
@@ -306,7 +334,7 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
       retryAfter: DateTime.now().add(http3FailureCooldown),
     );
     _newTokens.remove(origin);
-    _resumptionStates.remove(origin);
+    _removeResumptionState(origin);
     final state = _connections.remove(origin);
     state?.dispose();
   }
@@ -347,12 +375,54 @@ class _DatagramHttp3ConnectionManager extends Http3ConnectionManager {
   void close({bool force = false}) {
     _closed = true;
     _forceClosed = force;
+    _advertisedHttp3Origins.clear();
+    _failedHttp3Origins.clear();
+    _newTokens.clear();
+    _resumptionStates.clear();
+    _resumptionCacheBytes = 0;
     if (_ownsTcpConnectionManager) {
       _tcpConnectionManager.close(force: force);
     }
     if (force) {
-      _connections.forEach((_, state) => state.dispose());
+      final states = List<_DatagramHttp3ConnectionState>.of(
+        _connections.values,
+      );
+      _connections.clear();
+      for (final state in states) {
+        unawaited(state.dispose());
+      }
     }
+  }
+
+  _DatagramHttp3CachedResumptionState? _removeResumptionState(String origin) {
+    final removed = _resumptionStates.remove(origin);
+    if (removed != null) {
+      _resumptionCacheBytes -= removed.state.length;
+    }
+    return removed;
+  }
+
+  void _cacheResumptionState(
+    String origin, {
+    required String host,
+    required int port,
+    required Uint8List state,
+  }) {
+    _removeResumptionState(origin);
+    if (state.length > _maximumResumptionCacheBytes) return;
+    while (_resumptionStates.isNotEmpty &&
+        (_resumptionStates.length >= 64 ||
+            _resumptionCacheBytes + state.length >
+                _maximumResumptionCacheBytes)) {
+      _removeResumptionState(_resumptionStates.keys.first);
+    }
+    final stored = Uint8List.fromList(state);
+    _resumptionStates[origin] = _DatagramHttp3CachedResumptionState(
+      host: host,
+      port: port,
+      state: stored,
+    );
+    _resumptionCacheBytes += stored.length;
   }
 
   _Http3AlternativeService? _http3AlternativeFor(RequestOptions options) {
@@ -632,9 +702,8 @@ class _DatagramHttp3ClientConnection implements Http3ClientConnection {
             responseBodyBytes == contentLength;
       }
 
-      late final StreamSubscription<Uint8List> subscription;
-      subscription = stream.incoming.listen(
-        (data) {
+      void handleResponseData(Uint8List data) {
+        try {
           for (final frame in frameDecoder.add(data)) {
             if (frame is Http3HeadersFrame) {
               headerDecoding = headerDecoding.then((_) async {
@@ -668,7 +737,17 @@ class _DatagramHttp3ClientConnection implements Http3ClientConnection {
               responseData.add(frame.data);
             }
           }
-        },
+        } on Object catch (error, stackTrace) {
+          final failure = error is Http3ExcessiveLoadException
+              ? error
+              : _Http3ApplicationException(_h3FrameError, '$error');
+          scheduleMicrotask(() => _transport._failAll(failure, stackTrace));
+        }
+      }
+
+      late final StreamSubscription<Uint8List> subscription;
+      subscription = stream.incoming.listen(
+        handleResponseData,
         onDone: () {
           unawaited(headerDecoding.then((_) {
             if (!responseReady.isCompleted) {
@@ -748,7 +827,18 @@ class _DatagramHttp3ClientConnection implements Http3ClientConnection {
       if (requestStream != null) {
         final requestDone = Completer<void>();
         requestSubscription = requestStream.listen(
-          (data) => stream.add(Http3DataFrame(data).encode()),
+          (data) {
+            final writeReady = stream.addWithBackpressure(
+              Http3DataFrame(data).encode(),
+            );
+            if (writeReady == null) return;
+            requestSubscription!.pause();
+            unawaited(writeReady.then((_) {
+              if (!requestCancelled && !stream.wasStoppedByPeer) {
+                requestSubscription?.resume();
+              }
+            }));
+          },
           onError: requestDone.completeError,
           onDone: requestDone.complete,
         );
@@ -766,6 +856,8 @@ class _DatagramHttp3ClientConnection implements Http3ClientConnection {
       }
 
       await responseReady.future;
+      responseData.onPause = () => subscription.pause();
+      responseData.onResume = () => subscription.resume();
       responseData.onCancel = () {
         _transport.cancelRequest(stream.id);
         finishRequest();
@@ -840,12 +932,16 @@ class _DatagramQuicTransport {
   final _streams = <int, _DatagramQuicStream>{};
   final _peerStreams = <int, _DatagramPeerStream>{};
   final _pendingWrites = <int, Queue<_DatagramPendingWrite>>{};
+  final _pendingWriteBytes = <int, int>{};
+  final _pendingWriteWaiters = <int, Completer<void>>{};
   late final QpackDecoder _qpackDecoder;
   late final QpackEncoder _qpackEncoder;
   late final StreamSubscription<RawSocketEvent> _subscription;
 
   static const int _qpackMaximumTableCapacity = 16383; // From WebKit
   static const int _qpackMaximumBlockedStreams = 100; // From WebKit
+  static const int _writeHighWatermark = 64 * 1024;
+  static const int _writeLowWatermark = 32 * 1024;
 
   var _sentControlStream = false;
   int? _controlStreamId;
@@ -860,6 +956,7 @@ class _DatagramQuicTransport {
   Completer<void>? _streamCapacityChanged;
   var _closed = false;
   var _flushingWrites = false;
+  var _streamReadDrainScheduled = false;
   var _drainedNotified = false;
   int? _peerGoawayId;
   Object? _terminalError;
@@ -948,7 +1045,7 @@ class _DatagramQuicTransport {
   ]) {
     final stream = _streams.remove(streamId);
     if (stream == null) return;
-    _pendingWrites.remove(streamId);
+    _discardPendingWrites(streamId);
     _qpackDecoder.cancelStream(streamId);
     _qpackEncoder.cancelStream(streamId);
     _socket.streamStopSending(streamId, errorCode: 0x010c);
@@ -964,12 +1061,66 @@ class _DatagramQuicTransport {
   void sendStreamData(int streamId, List<int> data, {bool fin = false}) {
     if (_closed) return;
     if (data.isEmpty && !fin) return;
-    final pending = _DatagramPendingWrite(
+    _queueStreamData(
+      streamId,
       Uint8List.fromList(data),
       fin: fin,
     );
+  }
+
+  Future<void>? sendStreamDataWithBackpressure(
+    int streamId,
+    Uint8List data, {
+    bool fin = false,
+  }) {
+    if (_closed || (data.isEmpty && !fin)) return null;
+    _queueStreamData(streamId, data, fin: fin);
+    if ((_pendingWriteBytes[streamId] ?? 0) <= _writeHighWatermark) {
+      return null;
+    }
+    return (_pendingWriteWaiters[streamId] ??= Completer<void>()).future;
+  }
+
+  void _queueStreamData(
+    int streamId,
+    Uint8List data, {
+    required bool fin,
+  }) {
+    final pending = _DatagramPendingWrite(data, fin: fin);
     (_pendingWrites[streamId] ??= Queue()).add(pending);
+    _pendingWriteBytes[streamId] =
+        (_pendingWriteBytes[streamId] ?? 0) + data.length;
     _flushWrites();
+  }
+
+  void _pendingWriteRemoved(int streamId, _DatagramPendingWrite pending) {
+    final remaining = (_pendingWriteBytes[streamId] ?? 0) - pending.data.length;
+    if (remaining <= 0) {
+      _pendingWriteBytes.remove(streamId);
+    } else {
+      _pendingWriteBytes[streamId] = remaining;
+    }
+    if (remaining <= _writeLowWatermark) {
+      final waiter = _pendingWriteWaiters.remove(streamId);
+      if (waiter != null && !waiter.isCompleted) waiter.complete();
+    }
+  }
+
+  void _discardPendingWrites(int streamId) {
+    _pendingWrites.remove(streamId);
+    _pendingWriteBytes.remove(streamId);
+    final waiter = _pendingWriteWaiters.remove(streamId);
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
+  }
+
+  void _discardAllPendingWrites() {
+    _pendingWrites.clear();
+    _pendingWriteBytes.clear();
+    final waiters = List<Completer<void>>.of(_pendingWriteWaiters.values);
+    _pendingWriteWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
   }
 
   void _flushWrites() {
@@ -1003,6 +1154,7 @@ class _DatagramQuicTransport {
               _socket.streamClose(streamId);
             }
             writes.removeFirst();
+            _pendingWriteRemoved(streamId, pending);
           }
         }
         if (writes.isEmpty) {
@@ -1214,10 +1366,10 @@ class _DatagramQuicTransport {
     for (final stream in streams) {
       final writeErrorCode = _socket.streamWriteErrorCode(stream.id);
       if (writeErrorCode != null) {
-        _pendingWrites.remove(stream.id);
+        _discardPendingWrites(stream.id);
         stream.peerStopSending(writeErrorCode);
       }
-      while (!_closed) {
+      while (!_closed && !stream.isReadPaused) {
         final payload = _socket.streamRead(stream.id);
         if (payload == null) break;
         if (payload.isEmpty) {
@@ -1233,10 +1385,24 @@ class _DatagramQuicTransport {
       if (errorCode != null) {
         stream.fail(_DatagramStreamException(stream.id, errorCode));
         _streams.remove(stream.id);
-        _pendingWrites.remove(stream.id);
+        _discardPendingWrites(stream.id);
         _notifyDrained();
       }
     }
+  }
+
+  void _resumeStreamReads(int streamId) {
+    if (_closed || !_streams.containsKey(streamId) ||
+        _streamReadDrainScheduled) {
+      return;
+    }
+    _streamReadDrainScheduled = true;
+    scheduleMicrotask(() {
+      _streamReadDrainScheduled = false;
+      if (!_closed && _streams.containsKey(streamId)) {
+        _drainStreamReads();
+      }
+    });
   }
 
   void _drainPeerStreamReads() {
@@ -1327,7 +1493,7 @@ class _DatagramQuicTransport {
     for (final streamId in List<int>.of(_streams.keys)) {
       if (streamId < id) continue;
       final stream = _streams.remove(streamId)!;
-      _pendingWrites.remove(streamId);
+      _discardPendingWrites(streamId);
       _socket.streamReset(streamId, errorCode: 0x010b);
       stream.fail(Http3RequestRejectedException(
         streamId: streamId,
@@ -1368,7 +1534,7 @@ class _DatagramQuicTransport {
     final streams = List<_DatagramQuicStream>.of(_streams.values);
     _streams.clear();
     _peerStreams.clear();
-    _pendingWrites.clear();
+    _discardAllPendingWrites();
     _qpackDecoder.failBlocked(StateError('HTTP/3 connection is closed'));
     for (final stream in streams) {
       stream.terminate();
@@ -1384,10 +1550,11 @@ class _DatagramQuicTransport {
     final streams = List<_DatagramQuicStream>.of(_streams.values);
     _streams.clear();
     _peerStreams.clear();
-    _pendingWrites.clear();
+    _discardAllPendingWrites();
     _qpackDecoder.failBlocked(error, stackTrace);
     final applicationError = switch (error) {
       QpackException() => error.errorCode,
+      Http3ExcessiveLoadException() => _h3ExcessiveLoad,
       _Http3ApplicationException() => error.errorCode,
       _ => null,
     };
@@ -1488,16 +1655,28 @@ class _DatagramQuicStream implements QuicClientStream {
   _DatagramQuicStream({
     required this.transport,
     required this.id,
-  });
+  }) {
+    _incoming = StreamController<Uint8List>(
+      sync: true,
+      onPause: () => _readPaused = true,
+      onResume: () {
+        _readPaused = false;
+        transport._resumeStreamReads(id);
+      },
+    );
+  }
 
   final _DatagramQuicTransport transport;
   final int id;
-  final _incoming = StreamController<Uint8List>(sync: true);
+  late final StreamController<Uint8List> _incoming;
   final _peerStoppedSending = Completer<int>();
+  var _readPaused = false;
 
   Future<int> get peerStoppedSending => _peerStoppedSending.future;
 
   bool get wasStoppedByPeer => _peerStoppedSending.isCompleted;
+
+  bool get isReadPaused => _readPaused;
 
   @override
   Stream<Uint8List> get incoming => _incoming.stream;
@@ -1506,6 +1685,11 @@ class _DatagramQuicStream implements QuicClientStream {
   void add(List<int> bytes) {
     if (wasStoppedByPeer) return;
     transport.sendStreamData(id, bytes);
+  }
+
+  Future<void>? addWithBackpressure(Uint8List bytes) {
+    if (wasStoppedByPeer) return null;
+    return transport.sendStreamDataWithBackpressure(id, bytes);
   }
 
   @override
@@ -1552,6 +1736,13 @@ class _DatagramHttp3ConnectionState {
     isActive = true;
     latestIdleTimeStamp = DateTime.now().millisecondsSinceEpoch;
     return connection;
+  }
+
+  bool isIdleExpired(int now, int idleTimeout) {
+    if (isActive) return false;
+    final elapsed = now - latestIdleTimeStamp;
+    final effectiveTimeout = idleTimeout < 100 ? 100 : idleTimeout;
+    return elapsed >= effectiveTimeout;
   }
 
   void delayClose(int idleTimeout, void Function() callback) {

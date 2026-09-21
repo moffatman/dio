@@ -22,6 +22,23 @@ void main() {
     }
   }, timeout: const Timeout(Duration(seconds: 20)));
 
+  test('continues native UDP handshake after the pump takes ownership',
+      () async {
+    final harness = await _InspectorHarness.start(const [
+      '--split-server-flight',
+    ]);
+    RawDatagramSecureSocket? socket;
+    try {
+      final connected = await harness.connect(useNativeUdp: true);
+      socket = connected;
+      expect(connected.isHandshakeComplete, isTrue);
+      expect(connected.selectedProtocol, 'h3');
+    } finally {
+      await socket?.close();
+      await harness.close();
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
   test('races QUIC handshakes across address families', () async {
     final harness = await _InspectorHarness.start(const ['--listen-ipv6']);
     RawDatagramSecureSocket? socket;

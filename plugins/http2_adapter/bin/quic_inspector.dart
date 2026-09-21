@@ -20,7 +20,7 @@ const _sslTlsextErrAlertFatal = 2;
 const _quicPacketTypeInitial = 0;
 const _quicPacketTypeHandshake = 2;
 const _quicMinInitialDatagramSize = 1200;
-const _quicMaxDatagramPayloadSize = 1200;
+const _quicMaxDatagramPayloadSize = 1472;
 const _quicTagLength = 16;
 const _h3Alpn = 'h3';
 const _preferredServerConnectionId = <int>[
@@ -141,7 +141,10 @@ Future<void> main(List<String> args) async {
     goawayAfterFirstRequest: options.goawayAfterFirstRequest,
     rejectFirstRequestWithGoaway: options.rejectFirstRequestWithGoaway,
     echoApplicationData: options.echoApplicationData,
+    reorderFirstApplicationEchoPair:
+        options.reorderFirstApplicationEchoPair,
     sendFlowControlViolation: options.sendFlowControlViolation,
+    splitServerFlight: options.splitServerFlight,
     preferredAddressPort: preferredSocket?.port,
   );
   print('QUIC inspector listening on ${socket.address.address}:${socket.port}');
@@ -172,6 +175,13 @@ Future<void> main(List<String> args) async {
             !droppedFirstClientDatagram) {
           droppedFirstClientDatagram = true;
           print('dropped first client datagram length=${datagram.data.length}');
+          continue;
+        }
+        final maximumClientDatagram = options.dropClientDatagramsOver;
+        if (maximumClientDatagram != null &&
+            datagram.data.length > maximumClientDatagram) {
+          print('dropped oversized client datagram '
+              'length=${datagram.data.length} limit=$maximumClientDatagram');
           continue;
         }
         if (options.quiet) {
@@ -409,6 +419,7 @@ _PacketInspection _inspectPacket(
       streamFrames: frames.streamFrames,
       pathChallenges: frames.pathChallenges,
       datagrams: frames.datagrams,
+      ping: frames.ping,
       connectionClose: frames.connectionClose,
       initialToken: initialToken,
     ),
@@ -493,6 +504,7 @@ _PacketInspection _inspectShortHeaderPacket(
       streamFrames: frames.streamFrames,
       pathChallenges: frames.pathChallenges,
       datagrams: frames.datagrams,
+      ping: frames.ping,
       connectionClose: frames.connectionClose,
       initialToken: Uint8List(0),
     ),
@@ -505,6 +517,7 @@ _FrameSummary _parseFrames(Uint8List plaintext) {
   final streamFrames = <_StreamFrame>[];
   final datagrams = <Uint8List>[];
   final pathChallenges = <Uint8List>[];
+  var ping = false;
   var offset = 0;
   var paddingRun = 0;
   while (offset < plaintext.length) {
@@ -526,6 +539,7 @@ _FrameSummary _parseFrames(Uint8List plaintext) {
 
     switch (frameType.value) {
       case 0x01:
+        ping = true;
         print('  frame@$frameStart PING');
       case 0x04:
         final streamId = _readVarInt(plaintext, offset);
@@ -809,6 +823,7 @@ _FrameSummary _parseFrames(Uint8List plaintext) {
     false,
     pathChallenges,
     datagrams,
+    ping,
   );
 }
 
@@ -1317,6 +1332,7 @@ class _InspectedPacket {
     required this.streamFrames,
     required this.pathChallenges,
     required this.datagrams,
+    required this.ping,
     required this.connectionClose,
     required this.initialToken,
   });
@@ -1331,6 +1347,7 @@ class _InspectedPacket {
   final List<_StreamFrame> streamFrames;
   final List<Uint8List> pathChallenges;
   final List<Uint8List> datagrams;
+  final bool ping;
   final bool connectionClose;
   final Uint8List initialToken;
 }
@@ -1403,6 +1420,7 @@ class _FrameSummary {
     this.connectionClose = false,
     this.pathChallenges = const [],
     this.datagrams = const [],
+    this.ping = false,
   ]);
 
   final List<_CryptoFrame> cryptoFrames;
@@ -1411,6 +1429,7 @@ class _FrameSummary {
   final bool connectionClose;
   final List<Uint8List> pathChallenges;
   final List<Uint8List> datagrams;
+  final bool ping;
 }
 
 class _StreamFrame {
@@ -1466,6 +1485,7 @@ class _InspectorOptions {
     required this.certificateFile,
     required this.privateKeyFile,
     required this.dropFirstClientDatagram,
+    required this.dropClientDatagramsOver,
     required this.initialMaxData,
     required this.initialMaxStreamData,
     required this.maxIdleTimeout,
@@ -1489,7 +1509,9 @@ class _InspectorOptions {
     required this.goawayAfterFirstRequest,
     required this.rejectFirstRequestWithGoaway,
     required this.echoApplicationData,
+    required this.reorderFirstApplicationEchoPair,
     required this.sendFlowControlViolation,
+    required this.splitServerFlight,
     required this.listenIpv6,
     required this.quiet,
   });
@@ -1500,6 +1522,7 @@ class _InspectorOptions {
   final String? certificateFile;
   final String? privateKeyFile;
   final bool dropFirstClientDatagram;
+  final int? dropClientDatagramsOver;
   final int initialMaxData;
   final int initialMaxStreamData;
   final int maxIdleTimeout;
@@ -1523,7 +1546,9 @@ class _InspectorOptions {
   final bool goawayAfterFirstRequest;
   final bool rejectFirstRequestWithGoaway;
   final bool echoApplicationData;
+  final bool reorderFirstApplicationEchoPair;
   final bool sendFlowControlViolation;
+  final bool splitServerFlight;
   final bool listenIpv6;
   final bool quiet;
 
@@ -1534,6 +1559,7 @@ class _InspectorOptions {
     String? certificateFile;
     String? privateKeyFile;
     var dropFirstClientDatagram = false;
+    int? dropClientDatagramsOver;
     var initialMaxData = 1048576;
     var initialMaxStreamData = 262144;
     var maxIdleTimeout = 30000;
@@ -1557,7 +1583,9 @@ class _InspectorOptions {
     var goawayAfterFirstRequest = false;
     var rejectFirstRequestWithGoaway = false;
     var echoApplicationData = false;
+    var reorderFirstApplicationEchoPair = false;
     var sendFlowControlViolation = false;
+    var splitServerFlight = false;
     var listenIpv6 = false;
     var quiet = false;
     for (var i = 0; i < args.length; i++) {
@@ -1574,6 +1602,8 @@ class _InspectorOptions {
           privateKeyFile = args[++i];
         case '--drop-first-client-datagram':
           dropFirstClientDatagram = true;
+        case '--drop-client-datagrams-over':
+          dropClientDatagramsOver = int.parse(args[++i]);
         case '--initial-max-data':
           initialMaxData = int.parse(args[++i]);
         case '--initial-max-stream-data':
@@ -1621,8 +1651,12 @@ class _InspectorOptions {
           rejectFirstRequestWithGoaway = true;
         case '--echo-application-data':
           echoApplicationData = true;
+        case '--reorder-first-application-echo-pair':
+          reorderFirstApplicationEchoPair = true;
         case '--send-flow-control-violation':
           sendFlowControlViolation = true;
+        case '--split-server-flight':
+          splitServerFlight = true;
         case '--listen-ipv6':
           listenIpv6 = true;
         case '--quiet':
@@ -1645,6 +1679,7 @@ class _InspectorOptions {
       certificateFile: certificateFile,
       privateKeyFile: privateKeyFile,
       dropFirstClientDatagram: dropFirstClientDatagram,
+      dropClientDatagramsOver: dropClientDatagramsOver,
       initialMaxData: initialMaxData,
       initialMaxStreamData: initialMaxStreamData,
       maxIdleTimeout: maxIdleTimeout,
@@ -1668,7 +1703,9 @@ class _InspectorOptions {
       goawayAfterFirstRequest: goawayAfterFirstRequest,
       rejectFirstRequestWithGoaway: rejectFirstRequestWithGoaway,
       echoApplicationData: echoApplicationData,
+      reorderFirstApplicationEchoPair: reorderFirstApplicationEchoPair,
       sendFlowControlViolation: sendFlowControlViolation,
+      splitServerFlight: splitServerFlight,
       listenIpv6: listenIpv6,
       quiet: quiet,
     );
@@ -1677,7 +1714,8 @@ class _InspectorOptions {
   static Never _printUsageAndExit() {
     print('Usage: dart run bin/quic_inspector.dart [--port 4433] '
         '[--ssl path] [--crypto path] [--cert cert.pem --key key.pem] '
-        '[--drop-first-client-datagram] [--initial-max-data bytes] '
+        '[--drop-first-client-datagram] '
+        '[--drop-client-datagrams-over bytes] [--initial-max-data bytes] '
         '[--initial-max-stream-data bytes] '
         '[--max-idle-timeout milliseconds] [--terminate-first-client-stream] '
         '[--complete-response-reset-no-error] '
@@ -1686,13 +1724,15 @@ class _InspectorOptions {
         '[--version-negotiation-includes-v1] '
         '[--stateless-reset-after-handshake] [--rotate-connection-id] '
         '[--path-challenge-after-handshake] [--new-token] [--retry] '
-        '[--send-flow-control-violation] [--listen-ipv6] '
+        '[--send-flow-control-violation] [--split-server-flight] '
+        '[--listen-ipv6] '
         '[--quiet] '
         '[--preferred-address] [--reject-resumed-early-data] '
         '[--dynamic-qpack-response] [--redirect-location uri] '
         '[--response-alt-svc value] '
         '[--goaway-after-first-request] '
-        '[--reject-first-request-with-goaway] [--echo-application-data]');
+        '[--reject-first-request-with-goaway] [--echo-application-data] '
+        '[--reorder-first-application-echo-pair]');
     exit(0);
   }
 }
@@ -1994,7 +2034,9 @@ class _QuicInspectorServer {
     required this.goawayAfterFirstRequest,
     required this.rejectFirstRequestWithGoaway,
     required this.echoApplicationData,
+    required this.reorderFirstApplicationEchoPair,
     required this.sendFlowControlViolation,
+    required this.splitServerFlight,
     required this.preferredAddressPort,
   }) : tls = _BoringSslQuicServer(
           crypto: crypto,
@@ -2026,7 +2068,9 @@ class _QuicInspectorServer {
   final bool goawayAfterFirstRequest;
   final bool rejectFirstRequestWithGoaway;
   final bool echoApplicationData;
+  final bool reorderFirstApplicationEchoPair;
   final bool sendFlowControlViolation;
+  final bool splitServerFlight;
   final int? preferredAddressPort;
   final _connections = <String, _QuicInspectorConnection>{};
   final _versionNegotiationSent = <String>{};
@@ -2052,7 +2096,8 @@ class _QuicInspectorServer {
 
   void _scheduleWrite(RawDatagramSocket socket) {
     if (_writeTimers.containsKey(socket)) return;
-    _writeTimers[socket] = Timer(const Duration(milliseconds: 1), () {
+    _writeTimers[socket] = Timer(
+        Duration(milliseconds: splitServerFlight ? 5 : 1), () {
       _writeTimers.remove(socket);
       flushWrites(socket);
     });
@@ -2064,7 +2109,7 @@ class _QuicInspectorServer {
       socket.writeEventsEnabled = false;
       return;
     }
-    var budget = 8;
+    var budget = splitServerFlight ? 1 : 8;
     while (pending.isNotEmpty && budget-- != 0) {
       final datagram = pending.first;
       if (socket.send(datagram.$1, datagram.$2, datagram.$3) <= 0) {
@@ -2237,6 +2282,7 @@ class _QuicInspectorServer {
         rejectFirstRequestWithGoaway:
             rejectFirstRequestWithGoaway && connectionNumber == 0,
         echoApplicationData: echoApplicationData,
+        reorderFirstApplicationEchoPair: reorderFirstApplicationEchoPair,
         sendFlowControlViolation: sendFlowControlViolation,
         preferredServerConnectionId: preferredAddressPort == null
             ? null
@@ -2291,6 +2337,7 @@ class _QuicInspectorConnection {
     required this.goawayAfterFirstRequest,
     required this.rejectFirstRequestWithGoaway,
     required this.echoApplicationData,
+    required this.reorderFirstApplicationEchoPair,
     required this.sendFlowControlViolation,
     required this.preferredServerConnectionId,
   });
@@ -2316,6 +2363,7 @@ class _QuicInspectorConnection {
   final bool goawayAfterFirstRequest;
   final bool rejectFirstRequestWithGoaway;
   final bool echoApplicationData;
+  final bool reorderFirstApplicationEchoPair;
   final bool sendFlowControlViolation;
   final Uint8List? preferredServerConnectionId;
   final _alternateServerConnectionId = Uint8List.fromList(
@@ -2379,6 +2427,8 @@ class _QuicInspectorConnection {
   bool _sentRedirectResponse = false;
   bool _sentAltSvcResponse = false;
   bool _sentGoaway = false;
+  Uint8List? _heldApplicationEchoPacket;
+  bool _reorderedApplicationEchoPair = false;
   int _controlStreamWriteOffset = 0;
   _PacketProtection? _applicationWriteProtection;
   bool _applicationWriteKeyPhase = false;
@@ -2432,6 +2482,11 @@ class _QuicInspectorConnection {
     } else if (packet.level == _QuicEncryptionLevel.application &&
         packet.streamFrames.isNotEmpty) {
       print('  server <= 1-RTT streams=${packet.streamFrames.length}');
+    }
+    if (packet.level == _QuicEncryptionLevel.application && packet.ping) {
+      final frames = BytesBuilder(copy: false);
+      _appendAckRangesFrame(frames, _receivedPacketNumbers[packet.level]!);
+      responses.add(_buildShortHeaderPacket(frames.takeBytes()));
     }
     for (final challenge in packet.pathChallenges) {
       final frames = BytesBuilder(copy: false);
@@ -2569,7 +2624,10 @@ class _QuicInspectorConnection {
         packet.level == _QuicEncryptionLevel.application &&
         tls.writeSecrets.containsKey(_QuicEncryptionLevel.application) &&
         (packet.streamFrames.isNotEmpty || packet.datagrams.isNotEmpty)) {
-      responses.addAll(_buildApplicationEchoPackets(packet));
+      _appendApplicationEchoPackets(
+        responses,
+        _buildApplicationEchoPackets(packet),
+      );
     }
     if (dynamicQpackResponse &&
         !_sentDynamicQpackResponse &&
@@ -2726,6 +2784,33 @@ class _QuicInspectorConnection {
       responses.add(_buildShortHeaderPacket(frames.takeBytes()));
     }
     return responses;
+  }
+
+  void _appendApplicationEchoPackets(
+    List<Uint8List> responses,
+    List<Uint8List> echoPackets,
+  ) {
+    if (!reorderFirstApplicationEchoPair ||
+        _reorderedApplicationEchoPair) {
+      responses.addAll(echoPackets);
+      return;
+    }
+    for (final packet in echoPackets) {
+      if (_reorderedApplicationEchoPair) {
+        responses.add(packet);
+        continue;
+      }
+      final held = _heldApplicationEchoPacket;
+      if (held == null) {
+        _heldApplicationEchoPacket = packet;
+        continue;
+      }
+      responses.add(packet);
+      responses.add(held);
+      _heldApplicationEchoPacket = null;
+      _reorderedApplicationEchoPair = true;
+      print('  server reordered first application echo packet pair');
+    }
   }
 
   List<Uint8List> _buildApplicationEchoPackets(_InspectedPacket packet) {

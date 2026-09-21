@@ -17,6 +17,15 @@ class Http3StreamType {
   static const int qpackDecoder = 0x03;
 }
 
+class Http3ExcessiveLoadException implements Exception {
+  const Http3ExcessiveLoadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'HTTP/3 excessive load: $message';
+}
+
 abstract class Http3Frame {
   int get type;
 
@@ -175,6 +184,8 @@ class Http3FrameCodec {
 class Http3FrameDecoder {
   Http3FrameDecoder({this.streamDataFrames = false});
 
+  static const int _maximumBufferedPayloadSize = 256 * 1024;
+
   final bool streamDataFrames;
   final _header = <int>[];
   int? _frameType;
@@ -197,6 +208,14 @@ class Http3FrameDecoder {
         if (_frameType == null) {
           _frameType = decoded.value;
           continue;
+        }
+        if (_isDecodedFrameType(_frameType!) &&
+            !(_frameType == Http3FrameType.data && streamDataFrames) &&
+            decoded.value > _maximumBufferedPayloadSize) {
+          throw Http3ExcessiveLoadException(
+            'HTTP/3 frame payload exceeds '
+            '$_maximumBufferedPayloadSize bytes',
+          );
         }
         _remainingPayload = decoded.value;
         if (_remainingPayload == 0) {

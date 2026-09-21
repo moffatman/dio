@@ -18,6 +18,56 @@ class QuicTlsClientConfig {
   final List<String> applicationProtocols;
 }
 
+/// Parameters used to establish the UDP-backed QUIC socket for HTTP/3.
+class Http3DatagramSocketOptions {
+  const Http3DatagramSocketOptions({
+    required this.host,
+    required this.port,
+    required this.context,
+    required this.onBadCertificate,
+    required this.protocolSettings,
+    required this.useEchGrease,
+    required this.initialToken,
+    required this.resumptionState,
+    required this.enableEarlyData,
+    required this.useNativeUdp,
+    required this.timeout,
+  });
+
+  final String host;
+  final int port;
+  final SecurityContext? context;
+  final bool Function(X509Certificate certificate)? onBadCertificate;
+  final Map<String, Uint8List> protocolSettings;
+  final bool? useEchGrease;
+  final Uint8List? initialToken;
+  final Uint8List? resumptionState;
+  final bool enableEarlyData;
+  final bool useNativeUdp;
+  final Duration timeout;
+
+  Future<RawDatagramSecureSocket> connect() {
+    return RawDatagramSecureSocket.connect(
+      host,
+      port,
+      context: context,
+      onBadCertificate: onBadCertificate,
+      supportedProtocols: const <String>['h3'],
+      protocolSettings: protocolSettings,
+      useEchGrease: useEchGrease,
+      initialToken: initialToken,
+      resumptionState: resumptionState,
+      enableEarlyData: enableEarlyData,
+      useNativeUdp: useNativeUdp,
+      timeout: timeout,
+    );
+  }
+}
+
+typedef Http3DatagramSocketFactory = Future<RawDatagramSecureSocket> Function(
+  Http3DatagramSocketOptions options,
+);
+
 /// A TLS driver session that produces protected QUIC datagrams.
 ///
 /// The adapter keeps UDP socket ownership here, while the driver owns the TLS
@@ -89,6 +139,7 @@ abstract class Http3ConnectionManager {
     Duration http3FailureCooldown = const Duration(minutes: 5),
     Duration http3ConnectTimeout = const Duration(seconds: 15),
     bool useNativeUdp = false,
+    Http3DatagramSocketFactory? datagramSocketFactory,
   }) {
     return _DatagramHttp3ConnectionManager(
       idleTimeout: idleTimeout,
@@ -98,6 +149,7 @@ abstract class Http3ConnectionManager {
       http3FailureCooldown: http3FailureCooldown,
       http3ConnectTimeout: http3ConnectTimeout,
       useNativeUdp: useNativeUdp,
+      datagramSocketFactory: datagramSocketFactory,
     );
   }
 

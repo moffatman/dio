@@ -95,6 +95,30 @@ void main() {
 
       expect(chunks, List<int>.generate(64, (i) => i));
     });
+
+    test('rejects oversized buffered frame payloads', () {
+      final header = <int>[
+        ...QuicVariableLengthInteger.encode(Http3FrameType.headers),
+        ...QuicVariableLengthInteger.encode(256 * 1024 + 1),
+      ];
+
+      expect(
+        () => Http3FrameDecoder().add(header),
+        throwsA(isA<Http3ExcessiveLoadException>()),
+      );
+    });
+
+    test('does not apply the buffered frame limit to streamed DATA', () {
+      final prefix = <int>[
+        ...QuicVariableLengthInteger.encode(Http3FrameType.data),
+        ...QuicVariableLengthInteger.encode(256 * 1024 + 1),
+        7,
+      ];
+
+      final frames = Http3FrameDecoder(streamDataFrames: true).add(prefix);
+
+      expect((frames.single as Http3DataFrame).data, [7]);
+    });
   });
 
   group('HTTP/3 discovery', () {

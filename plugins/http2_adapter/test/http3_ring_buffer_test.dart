@@ -6,6 +6,246 @@ import 'dart:typed_data';
 import 'package:test/test.dart';
 
 void main() {
+  test('batches more than 64 concurrent stream-open requests', () async {
+    final harness = await _InspectorHarness.start(const ['--quiet']);
+    RawDatagramSecureSocket? socket;
+    StreamSubscription<RawSocketEvent>? subscription;
+    final errors = <Object>[];
+    try {
+      socket = await harness.connect();
+      subscription = socket.listen(
+        (_) {},
+        onError: errors.add,
+      );
+
+      // The native event protocol accepts at most 64 opens per pass. Queue
+      // enough while the first pass is in flight to require several batches.
+      for (var i = 0; i < 130; i++) {
+        expect(socket.openBidirectionalStream(), -1);
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(errors, isEmpty);
+      expect(socket.openBidirectionalStream(), greaterThanOrEqualTo(0));
+    } finally {
+      await subscription?.cancel();
+      await socket?.close();
+      await harness.close();
+    }
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('coalesces and reassembles reordered STREAM packets', () async {
+    final harness = await _InspectorHarness.start(const [
+      '--echo-application-data',
+      '--reorder-first-application-echo-pair',
+    ]);
+    RawDatagramSecureSocket? socket;
+    StreamSubscription<RawSocketEvent>? subscription;
+    try {
+      socket = await harness.connect(useNativeUdp: true);
+      final streamId = await _openBidirectionalStream(socket);
+      final expected = Uint8List.fromList(
+        List<int>.generate(8192, (index) => (index * 43 + 17) & 0xff),
+      );
+      final received = BytesBuilder(copy: false);
+      final finished = Completer<void>();
+      final peerStreams = <int>{};
+
+      void drainReads() {
+        _drainPeerStreams(socket!, peerStreams);
+        while (true) {
+          final chunk = socket.streamRead(streamId);
+          if (chunk == null) break;
+          if (chunk.isEmpty) {
+            if (!finished.isCompleted) finished.complete();
+            break;
+          }
+          received.add(chunk);
+        }
+      }
+
+      subscription = socket.listen(
+        (event) {
+          if (event == RawSocketEvent.read) drainReads();
+        },
+        onError: finished.completeError,
+      );
+
+      expect(socket.streamWrite(streamId, expected), expected.length);
+      socket.streamClose(streamId);
+      await _withInspectorDiagnostics(finished.future, harness);
+
+      expect(received.takeBytes(), orderedEquals(expected));
+      expect(
+        harness.output.any((line) {
+          final match = RegExp(r'^  server <= 1-RTT streams=(\d+)$')
+              .firstMatch(line);
+          return match != null && int.parse(match.group(1)!) > 1;
+        }),
+        isTrue,
+        reason: 'At least one QUIC packet should carry multiple STREAM frames.',
+      );
+      await harness.waitForOutput(
+        (line) => line.contains('reordered first application echo packet pair'),
+      );
+    } finally {
+      await subscription?.cancel();
+      await socket?.close();
+      await harness.close();
+    }
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a large unread stream does not block another and later resumes', () async {
+    final harness = await _InspectorHarness.start(const [
+      '--echo-application-data',
+      '--quiet',
+    ]);
+    RawDatagramSecureSocket? socket;
+    try {
+      socket = await harness.connect(useNativeUdp: true);
+      final unreadStreamId = await _openBidirectionalStream(socket);
+      final readableStreamId = await _openBidirectionalStream(socket);
+      final unreadData = Uint8List.fromList(
+        List<int>.generate(160 * 1024, (index) => (index * 31) & 0xff),
+      );
+      final expected = Uint8List.fromList(
+        List<int>.generate(4096, (index) => (index * 47 + 3) & 0xff),
+      );
+      final received = BytesBuilder(copy: false);
+      var unreadOffset = 0;
+      var readableOffset = 0;
+
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      while (unreadOffset < unreadData.length) {
+        final written =
+            socket.streamWrite(unreadStreamId, unreadData, unreadOffset);
+        unreadOffset += written;
+        if (written == 0) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Timed out writing unread stream.\n${harness.output.join('\n')}',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+      }
+      socket.streamClose(unreadStreamId);
+      while (readableOffset < expected.length) {
+        final written =
+            socket.streamWrite(readableStreamId, expected, readableOffset);
+        readableOffset += written;
+        if (written == 0) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Timed out writing readable stream.\n${harness.output.join('\n')}',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+      }
+      socket.streamClose(readableStreamId);
+
+      var finished = false;
+      while (!finished) {
+        final chunk = socket.streamRead(readableStreamId);
+        if (chunk == null) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Timed out reading unblocked stream.\n${harness.output.join('\n')}',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+          continue;
+        }
+        if (chunk.isEmpty) {
+          finished = true;
+        } else {
+          received.add(chunk);
+        }
+      }
+      expect(received.takeBytes(), orderedEquals(expected));
+
+      final unreadReceived = BytesBuilder(copy: false);
+      final resumeDeadline = DateTime.now().add(const Duration(seconds: 15));
+      var unreadFinished = false;
+      while (!unreadFinished) {
+        final chunk = socket.streamRead(unreadStreamId);
+        if (chunk == null) {
+          if (DateTime.now().isAfter(resumeDeadline)) {
+            throw TimeoutException(
+              'Timed out resuming unread stream.\n${harness.output.join('\n')}',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+          continue;
+        }
+        if (chunk.isEmpty) {
+          unreadFinished = true;
+        } else {
+          unreadReceived.add(chunk);
+        }
+      }
+      expect(unreadReceived.takeBytes(), orderedEquals(unreadData));
+    } finally {
+      await socket?.close();
+      await harness.close();
+    }
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('publishes native read cursors across repeated ring turns', () async {
+    final harness = await _InspectorHarness.start(const [
+      '--echo-application-data',
+      '--quiet',
+    ]);
+    RawDatagramSecureSocket? socket;
+    try {
+      socket = await harness.connect(useNativeUdp: true);
+      final streamId = await _openBidirectionalStream(socket);
+      final expected = Uint8List.fromList(
+        List<int>.generate(512 * 1024, (index) => (index * 59 + 11) & 0xff),
+      );
+      final received = BytesBuilder(copy: false);
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      var writeOffset = 0;
+      var writeClosed = false;
+      var readClosed = false;
+
+      while (!readClosed) {
+        if (writeOffset < expected.length) {
+          writeOffset += socket.streamWrite(streamId, expected, writeOffset);
+        } else if (!writeClosed) {
+          socket.streamClose(streamId);
+          writeClosed = true;
+        }
+
+        while (true) {
+          final chunk = socket.streamRead(streamId);
+          if (chunk == null) break;
+          if (chunk.isEmpty) {
+            readClosed = true;
+            break;
+          }
+          received.add(chunk);
+        }
+
+        if (!readClosed) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Timed out crossing stream read ring.\n${harness.output.join('\n')}',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+      }
+
+      expect(writeOffset, expected.length);
+      expect(received.takeBytes(), orderedEquals(expected));
+    } finally {
+      await socket?.close();
+      await harness.close();
+    }
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
   test('preserves FIN when a stream write ring saturates and wraps', () async {
     final harness = await _InspectorHarness.start(const [
       '--echo-application-data',
@@ -412,13 +652,14 @@ class _InspectorHarness {
     }
   }
 
-  Future<RawDatagramSecureSocket> connect() {
+  Future<RawDatagramSecureSocket> connect({bool useNativeUdp = false}) {
     return RawDatagramSecureSocket.connect(
       '127.0.0.1',
       port,
       context: SecurityContext(withTrustedRoots: false),
       onBadCertificate: (_) => true,
       supportedProtocols: const ['h3'],
+      useNativeUdp: useNativeUdp,
     ).timeout(const Duration(seconds: 10));
   }
 
