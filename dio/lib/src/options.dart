@@ -313,6 +313,7 @@ class Options {
       headers: _headers,
       extra: _extra,
       baseUrl: baseOpt.baseUrl,
+      sourceStackTrace: StackTrace.current,
       path: path,
       data: data,
       connectTimeout: baseOpt.connectTimeout,
@@ -436,6 +437,7 @@ class RequestOptions extends _RequestConfig with OptionsMixin {
     Map<String, dynamic>? queryParameters,
     this.onReceiveProgress,
     this.onSendProgress,
+    StackTrace? sourceStackTrace,
     this.cancelToken,
     String? baseUrl,
     Map<String, dynamic>? extra,
@@ -471,6 +473,7 @@ class RequestOptions extends _RequestConfig with OptionsMixin {
     this.queryParameters = queryParameters ?? {};
     this.baseUrl = baseUrl ?? '';
     this.connectTimeout = connectTimeout ?? 0;
+    this.sourceStackTrace = sourceStackTrace ?? StackTrace.current;
   }
 
   /// Create a Option from current instance with merging attributes.
@@ -522,6 +525,7 @@ class RequestOptions extends _RequestConfig with OptionsMixin {
       onReceiveProgress: onReceiveProgress ?? this.onReceiveProgress,
       onSendProgress: onSendProgress ?? this.onSendProgress,
       cancelToken: cancelToken ?? this.cancelToken,
+      sourceStackTrace: sourceStackTrace,
       extra: extra ?? Map.from(this.extra),
       headers: headers ?? Map.from(this.headers),
       responseType: responseType ?? this.responseType,
@@ -582,6 +586,8 @@ class RequestOptions extends _RequestConfig with OptionsMixin {
   ProgressCallback? onReceiveProgress;
 
   ProgressCallback? onSendProgress;
+
+  StackTrace? sourceStackTrace;
 }
 
 /// The [_RequestConfig] class describes the http request information and configuration.
